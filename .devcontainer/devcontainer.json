@@ -17,7 +17,7 @@
 	"containerUser": "vscode",
 	"remoteUser": "vscode",
 	"features": {
-		"ghcr.io/devcontainers/features/common-utils:2": {
+		"ghcr.io/devcontainers/features/common-utils:2.7.2": {
 			"username": "vscode",
 			"userUid": "1000",
 			"userGid": "1000",
@@ -27,7 +27,7 @@
 		"ghcr.io/devcontainers/features/git:1": {
 			"version": "os-provided"
 		},
-		"ghcr.io/devcontainers/features/node:2": {
+		"ghcr.io/devcontainers/features/node:2.1.2": {
 			"version": "lts"
 		},
 		"ghcr.io/anthropics/devcontainer-features/claude-code:1.0": {},
@@ -51,7 +51,6 @@
 	"postCreateCommand": "npm install -g @devcontainers/cli",
 	"mounts": [
 		"source=${localEnv:HOME}/.claude,target=/home/vscode/.claude,type=bind,consistency=cached",
-		"source=${localEnv:HOME}/.gemini,target=/home/vscode/.gemini,type=bind,consistency=cached",
 		"source=${localEnv:HOME}/.config/gh,target=/home/vscode/.config/gh,type=bind,consistency=cached",
 		"source=uv-vol,target=/home/vscode/.uv,type=volume,chown=true",
 		"source=skills-devcontainer-venv,target=/home/vscode/.venv,type=volume,chown=true"
