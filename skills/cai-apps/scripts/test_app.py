@@ -6,7 +6,8 @@
 """Try an Application's launcher inside the current CAI session, before (or without) creating the Application.
 
 Runs the manifest app's script in this session with the app's environment, binds it to one of the session's
-three web-app ports, probes the health path, prints the browser URL, and stops it. Standard library only.
+three web-app ports, probes the health path, prints the browser URL, and stops it with every process it started.
+Sets FORCE_COLOR=1 and CLICOLOR_FORCE=1 as a deployed app has them (override with --env). Standard library only.
 Needs CDSW_DOMAIN and CDSW_ENGINE_ID, which a CAI session already has. No CAI API call is made.
 
   test_app.py my-service                         # run the launcher on CDSW_APP_PORT, probe, stop
@@ -21,6 +22,7 @@ subdomain or name. Secrets are not in the manifest: pass them with --env KEY=@fi
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import signal
@@ -55,13 +57,54 @@ def port_in_use(port: str) -> bool:
         return sock.connect_ex(("127.0.0.1", int(port))) == 0
 
 
-def stop(proc: subprocess.Popen) -> None:
-    if proc.poll() is None:
-        proc.send_signal(signal.SIGTERM)
-        try:
-            proc.wait(10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+# A deployed app's environment has these, and tools such as uv then colour their output even into a pipe.
+DEPLOYED_ENV = {"FORCE_COLOR": "1", "CLICOLOR_FORCE": "1"}
+
+
+def uses_file(script: Path) -> bool:
+    """True if the script's code (not its comments or strings) refers to __file__."""
+    try:
+        tree = ast.parse(script.read_text(errors="replace"))
+    except SyntaxError:
+        return False  # the launcher fails on its own; no need to warn about __file__ too
+    return any(isinstance(node, ast.Name) and node.id == "__file__" for node in ast.walk(tree))
+
+
+def group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def stop(proc: subprocess.Popen, grace: float = 10) -> None:
+    """Stop the launcher and everything it started (its process group): SIGTERM, wait, then SIGKILL."""
+    pgid = proc.pid  # the launcher leads its own session, so its pid is the group id
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        proc.poll()
+        return
+    deadline = time.time() + grace
+    while time.time() < deadline:
+        proc.poll()  # reap the launcher, or its zombie keeps the group alive
+        if not group_alive(pgid):
+            return
+        time.sleep(0.2)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
+
+
+def on_sigterm(*_) -> None:
+    # Only raise: cleanup runs in main()'s `finally`. Calling stop() here could deadlock, because the signal
+    # may arrive inside proc.wait(), which holds Popen's waitpid lock.
+    raise SystemExit(143)
 
 
 def main() -> None:
@@ -92,15 +135,15 @@ def main() -> None:
         sys.exit(f"{port_name} is not set. Run this inside a CAI session.")
     engine, domain = os.environ.get("CDSW_ENGINE_ID", ""), os.environ.get("CDSW_DOMAIN", "")
 
-    env = {**os.environ, **app_env, **parse_assignments(args.env), "CDSW_APP_PORT": port}
+    env = {**os.environ, **DEPLOYED_ENV, **app_env, **parse_assignments(args.env), "CDSW_APP_PORT": port}
     health = env.get("CDSW_APP_POLLING_ENDPOINT", "/")
     root = Path(args.root).resolve()
     script = root / spec["script"]
     if not script.is_file():
         sys.exit(f"Script not found: {script}")
-    if "__file__" in script.read_text(errors="replace"):
+    if uses_file(script):
         print(
-            "warning: the script mentions __file__. A deployed app runs through a Jupyter kernel where it is "
+            "warning: the script uses __file__. A deployed app runs through a Jupyter kernel where it is "
             "undefined, so this may work here and fail there (see references/launchers.md)."
         )
 
@@ -111,8 +154,9 @@ def main() -> None:
         )
 
     print(f"{spec['subdomain']}: running {spec['script']} on {port_name}={port}, health {health}")
-    proc = subprocess.Popen([sys.executable, str(script)], cwd=root, env=env)
-    signal.signal(signal.SIGTERM, lambda *_: (stop(proc), sys.exit(143)))
+    # Its own session, so stop() can signal the launcher's children (uv, the server) along with it.
+    proc = subprocess.Popen([sys.executable, str(script)], cwd=root, env=env, start_new_session=True)
+    signal.signal(signal.SIGTERM, on_sigterm)
     url = f"http://127.0.0.1:{port}{health if health.startswith('/') else '/' + health}"
     deadline, status = time.time() + args.timeout, None
     try:
@@ -121,7 +165,6 @@ def main() -> None:
         if proc.poll() is not None:
             sys.exit(f"FAIL: the launcher exited with code {proc.returncode} before answering on {url}")
         if proc.poll() is None and (status is None or status >= 500):
-            stop(proc)
             sys.exit(f"FAIL: {url} gave {'no answer' if status is None else f'HTTP {status}'} within {args.timeout}s")
         if proc.poll() is not None:
             sys.exit(f"FAIL: the launcher exited with code {proc.returncode} while {url} was being probed")

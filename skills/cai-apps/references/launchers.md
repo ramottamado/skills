@@ -11,6 +11,9 @@ A CAI Application runs one script. Each app is its own pod with the **project fi
 - **Don't capture the child's output** (`stdout=PIPE`): the log then appears only when the program exits. Let it inherit stdout/stderr so the app log is live.
 - **Serve relative URLs only.** CAI serves each app under a path prefix, so a UI must call `api/ask`, not `/api/ask`.
 - **Health endpoint = liveness only.** CAI restarts apps whose polling endpoint fails. Never make `/health` touch a database, warehouse, Kerberos or another app, or an upstream outage becomes a restart loop. Put dependency checks on a different path and set `CDSW_APP_POLLING_ENDPOINT` to the liveness one.
+- **Don't log requests to the polling endpoint.** CAI requests `CDSW_APP_POLLING_ENDPOINT` constantly, so a server that logs every request fills the app log with health checks. Skip that path in the server's access log. With Python's `http.server`, override `log_request` and read `path` and `headers` with `getattr`, because a malformed request has neither.
+- **Ask for plain output from any command the launcher parses.** A deployed app's environment has `FORCE_COLOR=1` and `CLICOLOR_FORCE=1`, so tools such as uv colour their output even into a pipe. Then `startswith` matches fail and paths begin with escape codes, and the app log hides this because it renders the codes as colour. Pass `--color never` to uv, or for another tool set `NO_COLOR=1` and drop `FORCE_COLOR` and `CLICOLOR_FORCE` from that call's `env`. A session doesn't set them, but `test_app.py` does, so the session test catches this.
+- **Make the launcher's own log lines easy to find, and log why it chose a path.** The kernel echoes the launcher's source lines into the app log among its output. Give the launcher's lines a fixed prefix (`[launcher] ...`). If it uses `logging`, give its own logger its own `StreamHandler(sys.stderr)` and `propagate = False` rather than calling `logging.basicConfig()`, which does nothing when the root logger already has handlers, as it can in a kernel. When it falls back (another binary, the source path), log what it looked for and what it found.
 - **Find the interpreter before writing the launcher** (`uv`, `java`, `npx`/`node`, `bash`). If it is not on `PATH` or in the project, ask the user rather than assuming a location.
 - **Set an env var in the launcher only if its value must be generated at start or taken from another variable the CAI runtime sets.** Examples: the program's own port variable, filled from `CDSW_APP_PORT`; a path built at start (such as a database file under the project root); a `PATH` prepend (it extends the existing value, where an app-environment `PATH` would replace it); a per-process value like a Kerberos cache path containing the user id. Every other value (host, CA paths, feature flags, the program's fixed settings, secrets) goes in the CAI Application's environment, through the manifest's `env` or `cai_apps.py set <app> KEY=value` (see SKILL.md), so a config change needs only `set --restart` and no launcher edit. The launcher inherits the app environment.
 - **Fail fast on missing required env** with a message naming the variable; it lands in the app log.
@@ -67,7 +70,7 @@ cmd = ["bash", f"{root}/scripts/start.sh"]
 
 Inside the script, start with `set -euo pipefail` so a failed setup step stops the app with a non-zero status, `cd "$PROJECT_ROOT"` (the script runs as an ordinary process, so `$0` is also reliable), finish with `exec <program> ...` so the program replaces the shell and its exit status becomes the script's. Without `exec`, the shell's last command status is returned and signals reach only the shell.
 
-For a Kerberized app, see "Kerberos from a keytab" below.
+For a Kerberized app, see "Kerberos from a keytab" below. To run a built wheel rather than the source, see "Running a packaged app (wheel)" below.
 
 ### How the program takes host and port
 
@@ -80,6 +83,81 @@ The option names belong to the program, not to this skill, so never copy them fr
 | Nothing (hard-coded port or `0.0.0.0`) | Look for an undocumented env var or config key first; otherwise start it from a small entry script that calls its API with `host="127.0.0.1", port=...`. Don't put a reverse proxy in front of it. |
 
 Always take the port from `CDSW_APP_PORT`. It is often `8100`, but read it from the environment rather than hard-coding the number, since the platform decides it.
+
+## Running a packaged app (wheel)
+
+When the app should run a built wheel instead of the source checkout, install the wheel as a **uv tool**, not with `pip install --user`. A uv tool gets its own environment, so the editable install that `uv sync` puts in the shared `.venv` can't shadow it, and a session's `VIRTUAL_ENV` can't point it at another interpreter. It still runs through uv, as the rules above require. Install it from a session in the project. `$HOME` is the project mount `/home/cdsw`, so the tool (under `uv tool dir`, normally `/home/cdsw/.local/share/uv/tools`) is visible to the app's pod. Check the commands against the installed uv's docs (`uv tool --help`):
+
+```bash
+uv build --wheel && uv tool install dist/<pkg>-*.whl     # from the source checkout
+uv tool install ./<pkg>-<version>-py3-none-any.whl     # from a wheel file, no source needed
+uv tool install https://<host>/<path>/<pkg>-<version>-py3-none-any.whl   # from a URL, e.g. a release asset
+uv tool install --force <path-or-URL>                  # upgrade or replace
+uv tool uninstall <pkg>                                # back to the source path
+```
+
+The install happens once in the session, so the app needs no network access at start. The launcher runs the tool when it is installed and otherwise falls back to the source path from "Per language" above. A variable in the app environment (here `MY_APP_FROM_SOURCE=1`) forces the source path, and the launcher logs which path it took and why:
+
+```python
+import os, shutil, subprocess, sys
+from pathlib import Path
+
+PKG, ENTRY = "my-app", "my-app"                     # the name `uv tool list` shows, and the console script to run
+FORCE_SOURCE = "MY_APP_FROM_SOURCE"
+port = os.environ.get("CDSW_APP_PORT") or sys.exit("CDSW_APP_PORT is not set: run this as a Cloudera AI Application.")
+root = Path(os.environ.get("PROJECT_ROOT", "/home/cdsw"))  # the source checkout, for the fallback
+env = {**os.environ}                                # add only generated or CAI-derived values here, as above
+uv = shutil.which("uv") or str(Path.home() / ".local/bin/uv")
+if not Path(uv).exists():
+    sys.exit("uv not found: run `pip install --user uv`")
+
+
+def log(msg):
+    print(f"[launcher] {msg}", flush=True)
+
+
+def uv_out(*args):
+    # --color never: the app environment sets FORCE_COLOR and CLICOLOR_FORCE, and colour codes break parsing
+    return subprocess.run([uv, "--color", "never", *args], capture_output=True, text=True, env=env).stdout
+
+
+def installed_tool():
+    listing = uv_out("tool", "list")
+    version = next((l.split()[1].lstrip("v") for l in listing.splitlines() if l.startswith(f"{PKG} v")), None)
+    if not version:
+        log(f"no uv tool {PKG} in `uv tool list`")
+        return None
+    exe = Path(uv_out("tool", "dir").strip()) / PKG / "bin" / ENTRY
+    if not exe.exists():
+        log(f"uv tool {PKG} {version} is installed but {exe} does not exist")
+        return None
+    return version, exe
+
+
+if env.get(FORCE_SOURCE, "").lower() in ("1", "true", "yes"):
+    log(f"{FORCE_SOURCE} is set: skipping the uv tool")
+    tool = None
+else:
+    tool = installed_tool()
+if tool:
+    version, exe = tool
+    log(f"running uv tool {PKG} {version} ({exe})")
+    sys.exit(subprocess.run([str(exe)], env=env).returncode)
+
+if not (root / "pyproject.toml").exists():
+    sys.exit(f"{PKG} is not installed as a uv tool and there is no source in {root}: "
+             "run `uv tool install <path-or-URL-of-the-wheel>`, or check out the source there.")
+log(f"running from source in {root}")
+rc = subprocess.run([uv, "sync", "--frozen", "--no-dev", "--inexact"], cwd=root, env=env).returncode
+if rc:
+    sys.exit(rc)
+sys.exit(subprocess.run([uv, "run", "--frozen", "--no-sync", ENTRY], cwd=root, env=env).returncode)
+```
+
+- The launcher runs the tool's executable directly (`<tool dir>/<pkg>/bin/<entry>`), not through `uvx`, so nothing is resolved from an index at start.
+- **With the tool installed, saving source files and restarting deploys nothing.** Rebuild the wheel, `uv tool install --force` it, then restart the app.
+- The tool's environment uses the Python of the runtime it was installed from. After changing the app's runtime image (another Python), run `uv tool install --force` again from a session on the new runtime.
+- Test both paths in the session with `test_app.py`: once as is, once with `--env MY_APP_FROM_SOURCE=1`.
 
 ## Trusting an internal CA
 

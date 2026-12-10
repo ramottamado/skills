@@ -32,7 +32,7 @@ The manifest (non-secret app definitions) format is in [references/apps.example.
 
 To try a launcher in the current session before creating the Application (three session ports, health probe, browser URL), use [scripts/test_app.py](scripts/test_app.py) and read [references/session-testing.md](references/session-testing.md).
 
-For writing the app scripts themselves (port binding, Python, Node.js, Java and bash launchers, no `__file__` because runtimes are Jupyter-based, health checks, Kerberos refresh, app-to-app calls) read [references/launchers.md](references/launchers.md).
+For writing the app scripts themselves (port binding, Python, Node.js, Java and bash launchers, running a built wheel as a uv tool, no `__file__` because runtimes are Jupyter-based, coloured CLI output, health checks, Kerberos refresh, app-to-app calls) read [references/launchers.md](references/launchers.md).
 
 ## Workflow
 
@@ -53,7 +53,8 @@ For writing the app scripts themselves (port binding, Python, Node.js, Java and 
 - **`environment` is a JSON-encoded string and `PATCH` replaces it whole.** A naive PATCH with one key wipes the rest; the script always sends the full merged dict. Do the same if you call the API directly.
 - **Env var changes need a restart.** Variables are read at process start. A `set` that "worked" but changed nothing means you did not restart.
 - **App-level env vars are visible to anyone who can see the app's settings.** Decide what goes there accordingly.
-- **Deploying code = save/commit the files and `restart`.** Apps run the project's files in place from the shared filesystem.
+- **Deploying code = save/commit the files and `restart`.** Apps run the project's files in place from the shared filesystem. The exception is an app whose launcher runs a wheel installed as a uv tool: it ignores the source, so rebuild the wheel, `uv tool install --force` it, then restart (see "Running a packaged app (wheel)" in [references/launchers.md](references/launchers.md)).
+- **A deployed app's environment sets `FORCE_COLOR=1` and `CLICOLOR_FORCE=1`**, which a session doesn't. A launcher that parses a tool's output (uv and others) must ask for plain output (`--color never`), or it works in a session and takes the wrong path when deployed.
 - **Changing a subdomain** (`PATCH` `subdomain`, then restart) kills the old URL (certificate mismatch). Update every `*_SUBDOMAIN` variable on apps that call it, and tell people with bookmarks.
 
 ## Prerequisites (check before the first deployment)
