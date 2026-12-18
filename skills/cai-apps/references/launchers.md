@@ -159,6 +159,13 @@ sys.exit(subprocess.run([uv, "run", "--frozen", "--no-sync", ENTRY], cwd=root, e
 - The tool's environment uses the Python of the runtime it was installed from. After changing the app's runtime image (another Python), run `uv tool install --force` again from a session on the new runtime.
 - Test both paths in the session with `test_app.py`: once as is, once with `--env MY_APP_FROM_SOURCE=1`.
 
+## Packaged bundle in another project
+
+`cai_apps.py deploy` writes its own launcher for an app deployed as a bundle into a separate project: an offline wheelhouse installed as a uv tool, a JDK through SDKMAN, or a pinned Node.js build. It follows the rules above. See [manual-deploy.md](manual-deploy.md). Two runtime facts from it apply to any launcher:
+
+- **The runtime image's `/etc/pip.conf` sets `install.user = true`.** A launcher that creates a venv and runs its pip fails with "Can not perform a '--user' install". Set `PIP_CONFIG_FILE=/dev/null` or `PIP_USER=0` for that call. uv doesn't read pip's config.
+- **uv is not in the runtime image.** It lives in the project's `~/.local/bin`, so a new project has none until something runs `pip install --user uv`.
+
 ## Trusting an internal CA
 
 If the program calls HTTPS services signed by a private CA (the platform's own proxy, an internal API, an LLM gateway), it fails with certificate errors unless it trusts that CA. Ask the user where the CA certificate (PEM) is; don't guess. Keep it in the project, and set the runtime's own option. The env-var ones are fixed values, so they go in the app environment (`set <app> NODE_EXTRA_CA_CERTS=/home/cdsw/ca.pem`); the Java options go in `cmd`:

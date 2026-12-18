@@ -1,5 +1,5 @@
 {
-  "_comment": "Non-secret definition of the Applications. ${VAR} / ${VAR:-default} are filled from the local environment when `cai_apps.py create` runs; unset ones without a default abort the run. Never put secrets here: set them afterwards with `cai_apps.py set <app> KEY=@/path/to/file`.",
+  "_comment": "Non-secret definition of the Applications. ${VAR} / ${VAR:-default} are filled from the local environment when `cai_apps.py create` runs; unset ones without a default abort the run. Never put secrets here: set them afterwards with `cai_apps.py set <app> KEY=@/path/to/file`. A deploy record (deploy/apps.manual.json, written by `cai_apps.py deploy`) has the same shape plus a `manual_deploy` block per app, which `create` ignores; see references/manual-deploy.md.",
   "runtime_match": "pbj-workbench-python3.12-standard",
   "apps": [
     {

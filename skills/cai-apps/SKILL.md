@@ -1,6 +1,6 @@
 ---
 name: cai-apps
-description: Deploy and operate Cloudera AI (CAI/CML/CDSW) Applications from a project: create apps from a manifest, set env vars and secrets, run as a service account, restart, verify, and troubleshoot. Use when asked to deploy, restart, configure, rotate a token, check, or debug a CAI Application, or to write an app launcher script, in a session that has CDSW_DOMAIN and CDSW_APIV2_KEY. Not for CAI jobs, models, or sessions, other platforms' app hosting, or Python dependency changes (use python-dependency-management); no sibling skill covers those yet.
+description: Deploy and operate Cloudera AI (CAI/CML/CDSW) Applications from a project: create apps from a manifest, set env vars and secrets, run as a service account, restart, verify, and troubleshoot, or package an app for a deploy the user runs into a separate project that keeps its secrets from the agent. Use when asked to deploy, restart, configure, rotate a token, check, or debug a CAI Application, or to deploy one whose secrets the agent must not see, or to write an app launcher script, in a session that has CDSW_DOMAIN and CDSW_APIV2_KEY. Not for CAI jobs, models, or sessions, other platforms' app hosting, or Python dependency changes (use python-dependency-management); no sibling skill covers those yet.
 ---
 
 # Deploying and operating Cloudera AI Applications
@@ -9,7 +9,7 @@ A CAI Application is a long-running process the platform runs from a script in t
 
 ## Tooling
 
-[scripts/cai_apps.py](scripts/cai_apps.py) is a standard-library wrapper over the API. Run it from a CAI session in the project (the session already has `CDSW_DOMAIN`, `CDSW_PROJECT_ID`, `CDSW_APIV2_KEY`). Copy it into the project (for example `scripts/cai_apps.py`) if it should be versioned with the code, or call it by its path here. `test_app.py` imports `cai_apps.py`, so copy the two scripts into the same folder together.
+[scripts/cai_apps.py](scripts/cai_apps.py) is a standard-library wrapper over the API. Run it from a CAI session in the project (the session already has `CDSW_DOMAIN`, `CDSW_PROJECT_ID`, `CDSW_APIV2_KEY`). Copy it into the project (for example `scripts/cai_apps.py`) if it should be versioned with the code, or call it by its path here. The other scripts import it as a sibling (`test_app.py`, and `cai_deploy.py`, `cai_package.py` and `launcher_template.py` for `deploy`), so copy the whole `scripts/` folder together.
 
 ```bash
 uv run --script cai_apps.py list                                  # status, run-as, health path
@@ -24,6 +24,7 @@ uv run --script cai_apps.py create [--manifest deploy/apps.json] [--dry-run] [--
 uv run --script cai_apps.py backup [app ...] [-o file.json]   # all apps by default
 uv run --script cai_apps.py restore <file.json> [app ...] [--dry-run] [--start]
 uv run --script cai_apps.py delete <app> [--backup file.json] [--yes] [--dry-run]
+uv run --script cai_apps.py deploy [SOURCE] [--package-only OUT | --update-env NAME ...]   # the user runs it; see below
 ```
 
 An app is addressed by subdomain or name. Variable names ending `_KEY`, `_TOKEN`, `_SECRET`, `_PASSWORD` are treated as secrets and masked.
@@ -45,6 +46,10 @@ For writing the app scripts themselves (port binding, Python, Node.js, Java and 
 `backup` writes each app as the body `POST` create takes (`project_id`, `name`, `subdomain`, `script`, `cpu`, `memory`, `runtime_identifier`, `run_as`, `environment` as an object, and so on) plus the domain, project and timestamp. **The file contains every environment value, secrets included, in clear text.** It is created with mode 600, never overwrites an existing file, and must stay out of git (add it to `.gitignore`). Do not print or paste its contents. `restore` recreates the apps in a backup that are missing from the project (existing subdomains are skipped, so `delete` one first to restore over it). Like `create`, it stops each app right after creation unless `--start`; run `--dry-run` first (secrets masked). The payload carries `run_as` and `runtime_identifier`, so restoring into another project or deployment can fail if they don't exist there.
 
 `delete` is permanent. It asks you to type the app's subdomain unless `--yes` is passed, and refuses without a terminal. Use `--backup <file>` to save the app first. Confirm with the user before deleting, always back up first, and never pass `--yes` on your own initiative.
+
+## Deploying into a separate project (secrets the agent must not see)
+
+When the app's secrets must stay out of reach of the agent and of the source project's contributors, deploy a packaged bundle into a separate private project with `cai_apps.py deploy`. **The user runs it, not you:** it asks for the secrets on the terminal. Write and test the code, check the bundle with `deploy --package-only <empty-dir>` if useful, then give the user the command and tell them what it will ask. Read [references/manual-deploy.md](references/manual-deploy.md) first: who must and must not be a member of the target project, what each run asks and changes, the record it writes (`deploy/apps.manual.json`: the manifest's shape plus a `manual_deploy` block, no secret values), and the API and runtime facts behind it.
 
 ## Facts that cost time to learn
 
@@ -68,7 +73,7 @@ For writing the app scripts themselves (port binding, Python, Node.js, Java and 
 
 - **Keep an app's secrets as app variables** (`set <app> KEY=@file`), not as user-level variables of the run-as account. CAI applies the run-as account's user-level variables only when the app is started from the web UI. A start or restart through API v2 (`restart`, or any agent session) runs the app without them.
 - **Masking is a display setting, not access control.** Any project contributor can read an app's variables, and any project member, even a viewer, can read the project's variables. A private project only keeps out non-members.
-- **No store keeps a secret from the project's own contributors.** The app runs the project's files with the run-as account's API key in its environment, so anyone who can edit those files can make the app read and leak any secret it uses, wherever it is stored. A separate project for the app, whose only members are the owner and the run-as account, removes the direct read, but not this.
+- **No store keeps a secret from the project's own contributors.** The app runs the project's files with the run-as account's API key in its environment, so anyone who can edit those files can make the app read and leak any secret it uses, wherever it is stored. A separate project for the app, whose only members are the owner and the run-as account, removes the direct read, but not this. That's why `deploy` puts a packaged bundle there, not the source (see "Deploying into a separate project" above).
 
 ## First deployment
 

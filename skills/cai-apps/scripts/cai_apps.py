@@ -22,9 +22,16 @@ Run with `uv run --script cai_apps.py ...` (standard library only; plain `python
   cai_apps.py backup [app ...] [-o FILE]          # create payloads incl. env (secrets in clear), mode 600
   cai_apps.py restore FILE [app ...] [--dry-run] [--start]   # recreate apps missing from the project
   cai_apps.py delete my-service [--backup FILE] [--yes] [--dry-run]
+  cai_apps.py deploy [SOURCE]                   # package SOURCE, deploy it into a separate project (asks)
+  cai_apps.py deploy [SOURCE] --package-only OUT       # only build the bundle and launcher into OUT
+  cai_apps.py deploy [SOURCE] --update-env NAME ...    # set variables on the deployed app (asked hidden), restart
 
-The manifest is --manifest, else $CAI_APPS_MANIFEST, else ./deploy/apps.json.
+The manifest is --manifest, else $CAI_APPS_MANIFEST, else ./deploy/apps.json. For deploy it is --manifest, else
+SOURCE/deploy/apps.manual.json (the record of the last deploy), else SOURCE/deploy/apps.json.
 An app is addressed by subdomain or name.
+
+deploy is run by the user, not an agent: it asks for secrets, hidden, and puts them on an app in a project the
+agent and the source project's contributors are not members of. Only CDSW_DOMAIN and CDSW_APIV2_KEY are needed.
 """
 
 from __future__ import annotations
@@ -38,6 +45,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 
 SECRET_SUFFIXES = ("_KEY", "_TOKEN", "_SECRET", "_PASSWORD")
@@ -121,23 +129,35 @@ def env_of(app: dict) -> dict[str, str]:
 
 
 class Api:
-    def __init__(self) -> None:
+    def __init__(self, need_project: bool = True) -> None:
+        """`need_project=False` (deploy): the project is chosen later and set on `self.project`."""
         try:
-            self.domain, self.project = os.environ["CDSW_DOMAIN"], os.environ["CDSW_PROJECT_ID"]
-            self.key = os.environ["CDSW_APIV2_KEY"]
+            self.domain, self.key = os.environ["CDSW_DOMAIN"], os.environ["CDSW_APIV2_KEY"]
+            self.project = os.environ["CDSW_PROJECT_ID"] if need_project else os.environ.get("CDSW_PROJECT_ID", "")
         except KeyError as exc:
             sys.exit(f"{exc.args[0]} is not set. Run this from a CAI session in the project.")
         self.base = f"https://{self.domain}/api/v2"
 
-    def call(self, method: str, path: str, body: dict | None = None, fatal: bool = True) -> dict:
+    def call(
+        self,
+        method: str,
+        path: str,
+        body: dict | None = None,
+        fatal: bool = True,
+        *,
+        data: bytes | None = None,
+        content_type: str = "application/json",
+        timeout: int = 60,
+    ) -> dict:
+        """JSON `body`, or raw `data` with its `content_type` (a multipart upload)."""
         req = urllib.request.Request(
             f"{self.base}{path}",
-            json.dumps(body).encode() if body is not None else None,
-            {"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"},
+            json.dumps(body).encode() if body is not None else data,
+            {"Authorization": f"Bearer {self.key}", "Content-Type": content_type},
             method=method,
         )
         try:
-            with urllib.request.urlopen(req, timeout=60) as res:
+            with urllib.request.urlopen(req, timeout=timeout) as res:
                 return json.loads(res.read() or b"{}")
         except urllib.error.HTTPError as exc:
             err = ApiError(method, path, exc.code, exc.read().decode()[:300])
@@ -191,6 +211,36 @@ class Api:
             time.sleep(3)
         return status
 
+    def file_path(self, path: str) -> str:
+        # {path} takes "/" raw or as %2F; %2F is safe everywhere. (The root lists as "."; "%2F" alone gets 301.)
+        return f"/projects/{self.project}/files/{urllib.parse.quote(path, safe='')}"
+
+    def list_files(self, folder: str) -> list[str]:
+        """File names directly in a project folder (no subfolders); [] when the folder doesn't exist."""
+        try:
+            listing = self.call("GET", self.file_path(folder), fatal=False)
+        except ApiError:
+            return []
+        return [f["path"].rsplit("/", 1)[-1] for f in listing.get("files", []) if not f.get("is_dir")]
+
+    def remove_file(self, path: str) -> None:
+        try:
+            self.call("DELETE", self.file_path(path), fatal=False)
+        except ApiError:
+            pass  # not there: nothing to remove
+
+    def upload(self, dest: str, local: Path) -> None:
+        """Multipart upload whose field NAME is the destination, relative to /home/cdsw; folders are created.
+        An upload never overwrites: an existing file is kept and this one saved as "name(1).ext", so delete first."""
+        boundary = uuid.uuid4().hex
+        head = (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{dest}"; filename="{local.name}"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+        ).encode()
+        data = head + local.read_bytes() + f"\r\n--{boundary}--\r\n".encode()
+        content_type = f"multipart/form-data; boundary={boundary}"
+        self.call("POST", f"/projects/{self.project}/files", data=data, content_type=content_type, timeout=300)
+
 
 def cmd_list(api: Api, _: argparse.Namespace) -> None:
     for a in api.apps():
@@ -226,13 +276,16 @@ def cmd_set(api: Api, args: argparse.Namespace) -> None:
         restart(api, app)
 
 
-def restart(api: Api, app: dict) -> None:
+def restart(api: Api, app: dict) -> str:
+    """Restart (or start) the app, wait, and return its status."""
     # `:restart` on a failed app answers 404 "job run ... is not running"; stopping it first makes it startable.
     if api.call("GET", f"{api.apps_path}/{app['id']}")["status"] == "APPLICATION_FAILED":
         api.call("POST", f"{api.apps_path}/{app['id']}:stop", {})
         print(f"{app['subdomain']}: failed; stopping first ... {api.wait(app['id'])}")
     api.call("POST", f"{api.apps_path}/{app['id']}:restart", {})
-    print(f"{app['subdomain']}: restarting ... {api.wait(app['id'])}")
+    status = api.wait(app["id"])
+    print(f"{app['subdomain']}: restarting ... {status}")
+    return status
 
 
 def cmd_restart(api: Api, args: argparse.Namespace) -> None:
@@ -379,7 +432,8 @@ def cmd_create(api: Api, args: argparse.Namespace) -> None:
     specs = []
     for spec in manifest["apps"]:
         env = {k: expand(v, dict(os.environ), missing) for k, v in spec.get("env", {}).items()}
-        specs.append({**{k: v for k, v in spec.items() if k != "env"}, "environment": env})
+        # `manual_deploy` is the deploy record's own block, not an Application field.
+        specs.append({**{k: v for k, v in spec.items() if k not in ("env", "manual_deploy")}, "environment": env})
     if missing:
         sys.exit(f"Set these in your environment first: {', '.join(sorted(missing))}")
     runtime = resolve_runtime(api, manifest["runtime_match"])
@@ -497,7 +551,7 @@ def cmd_delete(api: Api, args: argparse.Namespace) -> None:
     print(f"{app['subdomain']}: deleted" if gone else f"{app['subdomain']}: delete requested, still listed")
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("list", help="applications, status, run-as and health path").set_defaults(fn=cmd_list)
@@ -557,7 +611,23 @@ def main() -> None:
     s.add_argument("--yes", action="store_true", help="skip the typed confirmation")
     s.add_argument("--dry-run", action="store_true")
     s.set_defaults(fn=cmd_delete)
-    args = p.parse_args()
+    s = sub.add_parser(
+        "deploy", help="package an app and deploy it into a separate project (run it yourself: it asks for secrets)"
+    )
+    s.add_argument("source", nargs="?", default=".", type=Path, help="the app's source folder (default: .)")
+    s.add_argument(
+        "--manifest", type=Path, help="default: SOURCE/deploy/apps.manual.json, else SOURCE/deploy/apps.json"
+    )
+    s.add_argument("--package-only", type=Path, metavar="OUT", help="only build the bundle and launcher into OUT")
+    s.add_argument(
+        "--update-env", nargs="+", metavar="NAME", help="set these variables on the deployed app, then restart it"
+    )
+    s.set_defaults(fn=None)
+    args = p.parse_args(argv)
+    if args.cmd == "deploy":
+        from cai_deploy import cmd_deploy  # sibling script, loaded only for deploy
+
+        sys.exit(cmd_deploy(args))
     args.fn(Api(), args)
 
 
