@@ -108,6 +108,7 @@ API v2, tested on version 26.06.13. Check the workbench's own `swagger.json` for
 |---|---|
 | `POST /projects` | `template: "local"`, documented as an empty project, fails within ~50 ms (`creation_status: failure`). `template: "blank"` works and gives a project with one `.gitignore`. |
 | `POST /projects/{id}/files` | The multipart **field name is the destination path** (relative to `/home/cdsw`). Folders are created as needed. |
+| same | An **empty file is rejected**: 400 `failed to write file ...: rpc error: code = Unknown desc = EOF`. `--package-only` can't show it. An app with no runtime dependencies used to hit it with an empty `requirements.txt`, which now gets a comment line. |
 | same | An upload **never overwrites**: to an existing path it saves `name(1).ext` and keeps the old file. Delete first, then check for `(n)` copies (the script does both). |
 | `GET`/`DELETE /projects/{id}/files/{path}` | `{path}` takes `/` raw or as `%2F`. The project root lists as `.`; `%2F` alone answers 301. A missing folder is an HTTP error. |
 | `PUT /projects/{id}/collaborators/{username}` | `{"permission": "operator"}` adds a machine user so it can be `run_as`. `GET /projects/{id}/machineusers` then gives its numeric `user_id`. |
