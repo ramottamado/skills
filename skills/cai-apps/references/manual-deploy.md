@@ -113,6 +113,7 @@ API v2, tested on version 26.06.13. Check the workbench's own `swagger.json` for
 | `PUT /projects/{id}/collaborators/{username}` | `{"permission": "operator"}` adds a machine user so it can be `run_as`. `GET /projects/{id}/machineusers` then gives its numeric `user_id`. |
 | `POST /projects/{id}/applications` | Starts the app at once, so the environment must be complete in the create request. Without `run_as` the app runs as its creator. |
 | `:restart` | On an app in `APPLICATION_FAILED`: 404 "job run … is not running". `:stop` it first. |
+| `…/files/{path}:download` | A **`POST`**, not a `GET` (a `GET` answers 404). It returns the file's bytes. |
 
 Why the standard library and not `cmlapi`: `cmlapi` reaches a session through a runtime add-on on its `PYTHONPATH`, which `python -I` and `uv run --script` don't see. The client the workbench serves (`https://$CDSW_DOMAIN/api/v2/python.tar.gz`) needs `uv run --with <url> --native-tls` on every run. And its `upload_file` can't place a file in a folder: it always sends the field name `file` with the file's base name, so `x/y/file.txt` lands at the project root as `file.txt`.
 
@@ -124,6 +125,16 @@ Runtime facts the launcher relies on:
 - **Java**: the runtimes have no suitable JDK. SDKMAN installs with `https://get.sdkman.io?rcupdate=false` (no shell rc edits), with `sdkman_auto_answer=true` and `sdkman_colour_enable=false` in `etc/config`, then `sdk install java <id>`. Identifiers include the build, such as `21.0.13.1+2-tem`. `JAVA_HOME` in the app environment overrides it.
 - **Node.js**: the official `node-vX-linux-x64.tar.xz`, with the version and sha256 recorded at packaging (from `index.json` and `SHASUMS256.txt`). `NODE_HOME` overrides it.
 - **First-start downloads vs. health checks**: a JDK is ~200 MB, and downloads from GitHub release assets were throttled at times (~150 KB/s). Meanwhile the app doesn't listen, so the health check fails and CAI may restart it. SDKMAN resumes its partial download across restarts, but slowly. Install the JDK once from a session in the target project (`sdk install java <id>`), or set `JAVA_HOME`.
+
+## Verified on CAI
+
+An end-to-end run on 26.06.13 passed every step, with an "other" app (a tarball and a start command) run as a dedicated machine user:
+
+- `--package-only`, with `.env` left out of the tarball
+- the first deploy into a new private project, with a typed secret that reaches the app and stays out of the record
+- a redeploy from the record, with new code and a changed variable, keeping the typed secret
+- `--update-env`
+- moving the app to another subdomain, deleting the old app and copying its variables
 
 ## Not yet verified
 
