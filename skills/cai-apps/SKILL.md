@@ -15,7 +15,7 @@ A CAI Application is a long-running process the platform runs from a script in t
 uv run --script cai_apps.py list                                  # status, run-as, health path
 uv run --script cai_apps.py env <app> [--reveal]                  # secrets masked unless --reveal
 uv run --script cai_apps.py set <app> KEY=value KEY2=@/path/file [--unset K] [--restart] [--dry-run]
-uv run --script cai_apps.py restart <app>                         # also starts a stopped app; waits
+uv run --script cai_apps.py restart <app>                         # also starts a stopped app, stops a failed one first; waits
 uv run --script cai_apps.py stop <app>
 uv run --script cai_apps.py users [--all] [--json]                # machine users (valid run-as ids), who runs as whom
 uv run --script cai_apps.py run-as <app> <numeric-user-id> [--no-check]   # refuses an id that is not a machine user
@@ -32,7 +32,7 @@ The manifest (non-secret app definitions) format is in [references/apps.example.
 
 To try a launcher in the current session before creating the Application (three session ports, health probe, browser URL), use [scripts/test_app.py](scripts/test_app.py) and read [references/session-testing.md](references/session-testing.md).
 
-For writing the app scripts themselves (port binding, Python, Node.js, Java and bash launchers, running a built wheel as a uv tool, no `__file__` because runtimes are Jupyter-based, coloured CLI output, health checks, Kerberos refresh, app-to-app calls) read [references/launchers.md](references/launchers.md).
+For writing the app scripts themselves (port binding, Python, Node.js, Java and bash launchers, running a built wheel as a uv tool, no `__file__` because runtimes are Jupyter-based, coloured CLI output, health checks, Kerberos refresh, the request headers CAI's proxy adds (`remote-user`), app-to-app calls) read [references/launchers.md](references/launchers.md).
 
 ## Workflow
 
@@ -52,7 +52,7 @@ For writing the app scripts themselves (port binding, Python, Node.js, Java and 
 - **Creating an app starts it immediately**, half-configured. `create` stops each new app straight away unless `--start`.
 - **`environment` is a JSON-encoded string and `PATCH` replaces it whole.** A naive PATCH with one key wipes the rest; the script always sends the full merged dict. Do the same if you call the API directly.
 - **Env var changes need a restart.** Variables are read at process start. A `set` that "worked" but changed nothing means you did not restart.
-- **App-level env vars are visible to anyone who can see the app's settings.** Decide what goes there accordingly.
+- **App-level env vars are visible to every project contributor, and project-level env vars to every project member** (even a viewer gets them in full from `GET /api/v2/projects/{id}`). See "Secrets" below.
 - **Deploying code = save/commit the files and `restart`.** Apps run the project's files in place from the shared filesystem. The exception is an app whose launcher runs a wheel installed as a uv tool: it ignores the source, so rebuild the wheel, `uv tool install --force` it, then restart (see "Running a packaged app (wheel)" in [references/launchers.md](references/launchers.md)).
 - **A deployed app's environment sets `FORCE_COLOR=1` and `CLICOLOR_FORCE=1`**, which a session doesn't. A launcher that parses a tool's output (uv and others) must ask for plain output (`--color never`), or it works in a session and takes the wrong path when deployed.
 - **Changing a subdomain** (`PATCH` `subdomain`, then restart) kills the old URL (certificate mismatch). Update every `*_SUBDOMAIN` variable on apps that call it, and tell people with bookmarks.
@@ -65,6 +65,10 @@ For writing the app scripts themselves (port binding, Python, Node.js, Java and 
 4. Any third-party API keys the apps need.
 
 **Secrets**: put each in a `chmod 600` file and pass `KEY=@/path/to/file`. That keeps values out of shell history and the conversation. Never print them; `env` masks by default, and avoid `--reveal` unless the user asks.
+
+- **Keep an app's secrets as app variables** (`set <app> KEY=@file`), not as user-level variables of the run-as account. CAI applies the run-as account's user-level variables only when the app is started from the web UI. A start or restart through API v2 (`restart`, or any agent session) runs the app without them.
+- **Masking is a display setting, not access control.** Any project contributor can read an app's variables, and any project member, even a viewer, can read the project's variables. A private project only keeps out non-members.
+- **No store keeps a secret from the project's own contributors.** The app runs the project's files with the run-as account's API key in its environment, so anyone who can edit those files can make the app read and leak any secret it uses, wherever it is stored. A separate project for the app, whose only members are the owner and the run-as account, removes the direct read, but not this.
 
 ## First deployment
 
@@ -105,6 +109,8 @@ A request without the token gets a `302` to the CAI login page: the app is up an
 
 | Symptom | Cause and fix |
 |---|---|
+| App fails about 4 s after each start | Usually the launcher's own check: a required variable is missing and it exits. Read the launcher's checks and the app log before suspecting the platform. |
+| `restart` answers `404 ... job run ... is not running` | The app is in `APPLICATION_FAILED`, which `:restart` refuses. The script stops a failed app first; through the API, `:stop` it and then `:restart`. |
 | App restart-loops | The polling endpoint (`CDSW_APP_POLLING_ENDPOINT`) fails. Make it liveness-only: no database, Kerberos or downstream calls. |
 | `421 Invalid Host header` (MCP server) | The MCP SDK's host check rejects proxied requests. Disable it in the launcher, or set an allow-list. |
 | Exits at start with a Kerberos error | Keytab missing at the path the launcher uses, principal does not match the keytab, or the KDC/realm is unreachable. |
@@ -118,7 +124,7 @@ A request without the token gets a `302` to the CAI login page: the app is up an
 
 ## Without the script
 
-Base `https://$CDSW_DOMAIN/api/v2/projects/$CDSW_PROJECT_ID/applications` with `Authorization: Bearer $CDSW_APIV2_KEY`. `GET` lists (paginated with `page_size` and `page_token`; follow `next_page_token`), `POST` creates, `PATCH .../{id}` updates, and `POST .../{id}:restart` and `:stop` control state. Machine users (valid `run_as` ids) are `GET .../projects/$CDSW_PROJECT_ID/machineusers` (`run_as_machine_user_collaborators[]` with `user_id`, `user_name`), and `GET .../users/{user_id}` names an id. Statuses include `APPLICATION_STARTING` and `APPLICATION_STOPPING`, so wait for them to settle. Everything else is in the swagger document above.
+Base `https://$CDSW_DOMAIN/api/v2/projects/$CDSW_PROJECT_ID/applications` with `Authorization: Bearer $CDSW_APIV2_KEY`. `GET` lists (paginated with `page_size` and `page_token`; follow `next_page_token`), `POST` creates, `PATCH .../{id}` updates, and `POST .../{id}:restart` and `:stop` control state. Machine users (valid `run_as` ids) are `GET .../projects/$CDSW_PROJECT_ID/machineusers` (`run_as_machine_user_collaborators[]` with `user_id`, `user_name`), and `GET .../users/{user_id}` names an id. Statuses include `APPLICATION_STARTING` and `APPLICATION_STOPPING`, so wait for them to settle. A failed app must be stopped before `:restart` works. Use only the v2 `:restart`. The v1 endpoint (`PUT /api/v1/projects/{owner}/{project}/applications/{id}/restart`) can answer `400` and still restart the app, without recording an audit event, so after any error check the status before you retry. Everything else is in the swagger document above.
 
 ## Skill feedback
 

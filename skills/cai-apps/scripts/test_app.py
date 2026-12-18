@@ -38,6 +38,13 @@ from cai_apps import expand, find_app, manifest_path, parse_assignments  # sibli
 
 PORT_VARS = {"APP": "CDSW_APP_PORT", "READONLY": "CDSW_READONLY_PORT", "PUBLIC": "CDSW_PUBLIC_PORT"}
 URL_PREFIX = {"APP": "", "READONLY": "read-only-", "PUBLIC": "public-"}
+# Observed access: CDSW_APP_PORT admits only the session's owner (others, even the project owner, get 403), and
+# CDSW_PUBLIC_PORT answers requests without any CAI login.
+BROWSER_NOTE = {
+    "APP": "log in to CAI as the session's owner; other users get 403",
+    "READONLY": "log in to CAI first",
+    "PUBLIC": "no login needed",
+}
 
 
 def probe(url: str) -> int | None:
@@ -170,7 +177,12 @@ def main() -> None:
             sys.exit(f"FAIL: the launcher exited with code {proc.returncode} while {url} was being probed")
         print(f"OK: {url} answered HTTP {status}")
         if engine and domain:
-            print(f"Browser (log in to CAI first): https://{URL_PREFIX[args.port_var]}{engine}.{domain}")
+            print(f"Browser ({BROWSER_NOTE[args.port_var]}): https://{URL_PREFIX[args.port_var]}{engine}.{domain}")
+        if args.port_var == "PUBLIC" and args.keep:
+            print(
+                "warning: the public port needs no login. Anyone who has the URL can reach the app while it runs; "
+                "stop it as soon as you are done."
+            )
         if args.keep:
             print("Running. Press Ctrl-C to stop.")
             proc.wait()

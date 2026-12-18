@@ -13,7 +13,7 @@ Run with `uv run --script cai_apps.py ...` (standard library only; plain `python
   cai_apps.py set my-service LOG_LEVEL=debug --restart
   cai_apps.py set my-service SERVICE_TOKEN=@/path/to/file   # value read from a file
   cai_apps.py set my-service --unset OLD_VAR
-  cai_apps.py restart my-service               # also starts a stopped app
+  cai_apps.py restart my-service               # also starts a stopped app; stops a failed one first
   cai_apps.py stop my-service
   cai_apps.py users [--all] [--json]               # machine users (valid run-as ids) and who runs what
   cai_apps.py run-as my-service 20 [--no-check]    # numeric id of a project machine user
@@ -227,6 +227,10 @@ def cmd_set(api: Api, args: argparse.Namespace) -> None:
 
 
 def restart(api: Api, app: dict) -> None:
+    # `:restart` on a failed app answers 404 "job run ... is not running"; stopping it first makes it startable.
+    if api.call("GET", f"{api.apps_path}/{app['id']}")["status"] == "APPLICATION_FAILED":
+        api.call("POST", f"{api.apps_path}/{app['id']}:stop", {})
+        print(f"{app['subdomain']}: failed; stopping first ... {api.wait(app['id'])}")
     api.call("POST", f"{api.apps_path}/{app['id']}:restart", {})
     print(f"{app['subdomain']}: restarting ... {api.wait(app['id'])}")
 

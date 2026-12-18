@@ -212,6 +212,21 @@ CAI starts an app with a ticket for the run-as user, but it lasts about 15 minut
 
 The `mcp` SDK auto-enables a Host-header check for `127.0.0.1` binds, which rejects proxied requests with `421 Invalid Host header`. Disable it in the launcher unless an explicit allow-list is configured.
 
+## Request headers from the CAI proxy
+
+The proxy adds headers to every request it passes to the app. Observed on a deployed app:
+
+- `cookie`, which carries the user's CAI session
+- `remote-user`, the signed-in user's name, and `remote-user-perm`, their permission on the project
+- `x-cdp-request-id`, `x-request-id`, `x-forwarded-for` and `x-forwarded-proto`
+- six `x-envoy-*` mesh headers, including an encoded `x-envoy-peer-metadata`
+
+`Authorization` never reaches the app: the proxy consumes it.
+
+- **An app that forwards requests to another service must allow-list the headers it passes on.** Copying them all sends the user's CAI session cookie and identity downstream.
+- **`remote-user` identifies the caller** for per-user decisions, such as hiding personal data from users who are not on an allowlist. A browser request carries the signed-in user, a request with a Bearer API key carries the key's owner, and a request from a session's machine user carries that machine user. Treat a request without the header as anonymous.
+- **Trust `remote-user` only on authenticated routes.** On an app with `bypass_authentication`, or a session's public port, the proxy still adds it when the browser has a CAI session. Whether it strips a `remote-user` the client sent itself has not been tested, so anyone could set it there.
+
 ## App-to-app calls
 
 Apps reach each other through the CAI proxy at `https://<subdomain>.$CDSW_DOMAIN` with `Authorization: Bearer <token>`. Derive the URL from a `*_SUBDOMAIN` env var so a subdomain change is one variable. Use a **dedicated long-lived API key** as the token (see SKILL.md), never the injected `CDSW_API_KEY`/`CDSW_APIV2_KEY`. Only the user-facing app needs a browser login; have it proxy `/api/*` server-side so the browser never needs CORS or the token.
