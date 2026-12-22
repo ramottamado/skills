@@ -2,14 +2,16 @@
 and of the source project's contributors. The user runs it, not an agent: it asks for secrets, hidden.
 
   a. the app: the record of the last deploy (deploy/apps.manual.json), else the manifest; shown for confirmation
-  b. a bundle and launcher.py (cai_package.py)
+  b. a bundle and launcher.py (cai_package.py): python builds the wheel from SOURCE, or takes the one given with
+     --wheel; a SOURCE with uncommitted changes is packaged only once confirmed
   c. a project: a new private one (template "blank"), or one of the user's; its members are listed
   d. optionally a run-as machine user, added with Operator access (which run_as needs)
   e. for an existing app, the settings that differ, applied with one PATCH once confirmed (before any upload);
      for a changed subdomain, whether to keep the old app or delete it once the new one runs
   f. upload to apps/<subdomain>/ (an upload never overwrites: delete first, then check for "name(1).ext")
   g. create the app with the manifest's env plus typed variables, or restart it
-  h. the record: the manifest's shape plus a manual_deploy block, with the NAMES of typed variables only
+  h. the record: the manifest's shape plus a manual_deploy block, with the NAMES of typed variables only, and what
+     was deployed (the wheel and its sha256, the version, SOURCE's commit and whether it had changes)
 
 A sibling of cai_apps.py and cai_package.py: copy the scripts folder together. Standard library only.
 """
@@ -352,6 +354,12 @@ def write_record(
         "port_var": b.port_var,
         "required": b.required,
         "prompted_env": prompted,
+        "version": b.version,
+        "wheel": b.wheel,
+        "wheel_sha256": b.wheel_sha256,
+        "uv_version": b.uv_version,
+        "source_commit": b.source_commit,
+        "source_dirty": b.source_dirty,
     }
     entry = {
         "name": app.name,
@@ -362,7 +370,7 @@ def write_record(
         "description": app.description,
         "bypass_authentication": app.bypass_authentication,
         "env": app.env_template,
-        "manual_deploy": {k: v for k, v in manual.items() if v not in ("", [])},
+        "manual_deploy": {k: v for k, v in manual.items() if v not in ("", [], None)},
     }
     doc["apps"] = [a for a in doc.get("apps", []) if a.get("subdomain") not in (app.subdomain, drop)] + [entry]
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -373,6 +381,10 @@ def write_record(
 def cmd_deploy(args: argparse.Namespace, prompter: Prompter | None = None, api: Api | None = None) -> int:
     prompter = prompter or Prompter()
     os.umask(0o077)
+    if args.package_only and args.update_env:
+        die("--update-env and --package-only don't go together")
+    if args.wheel and args.update_env:
+        die("--update-env uploads nothing: --wheel doesn't go with it")
     source = args.source.resolve()
     record = source / "deploy" / RECORD
     manifest = args.manifest or next((p for p in (record, source / "deploy" / "apps.json") if p.exists()), None)
@@ -385,8 +397,6 @@ def cmd_deploy(args: argparse.Namespace, prompter: Prompter | None = None, api: 
     if not SUBDOMAIN.fullmatch(app.subdomain):
         die(f"subdomain '{app.subdomain}': lowercase letters, digits and dashes only")
     dest = f"apps/{app.subdomain}"
-    if args.package_only and args.update_env:
-        die("--update-env and --package-only don't go together")
     if not args.package_only:
         api = api or Api(need_project=False)
 
@@ -405,7 +415,7 @@ def cmd_deploy(args: argparse.Namespace, prompter: Prompter | None = None, api: 
         else:
             out = work / "bundle"
             out.mkdir()
-        bundle = package(source, out, work, app, prompter)
+        bundle = package(source, out, work, app, prompter, args.wheel)
         empty = empty_files(out)
         if empty and api is not None:  # checked before a project is created
             die(f"CAI can't upload an empty file: {', '.join(empty)} (give each some content, or leave it out)")

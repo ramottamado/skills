@@ -24,7 +24,7 @@ uv run --script cai_apps.py create [--manifest deploy/apps.json] [--dry-run] [--
 uv run --script cai_apps.py backup [app ...] [-o file.json]   # all apps by default
 uv run --script cai_apps.py restore <file.json> [app ...] [--dry-run] [--start]
 uv run --script cai_apps.py delete <app> [--backup file.json] [--yes] [--dry-run]
-uv run --script cai_apps.py deploy [SOURCE] [--package-only OUT | --update-env NAME ...]   # the user runs it; see below
+uv run --script cai_apps.py deploy [SOURCE] [--wheel PATH] [--package-only OUT | --update-env NAME ...]   # the user runs it; see below
 ```
 
 An app is addressed by subdomain or name. Variable names ending `_KEY`, `_TOKEN`, `_SECRET`, `_PASSWORD` are treated as secrets and masked.

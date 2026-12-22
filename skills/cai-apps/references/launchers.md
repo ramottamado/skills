@@ -164,7 +164,7 @@ sys.exit(subprocess.run([uv, "run", "--frozen", "--no-sync", ENTRY], cwd=root, e
 `cai_apps.py deploy` writes its own launcher for an app deployed as a bundle into a separate project: an offline wheelhouse installed as a uv tool, a JDK through SDKMAN, or a pinned Node.js build. It follows the rules above. See [manual-deploy.md](manual-deploy.md). Two runtime facts from it apply to any launcher:
 
 - **The runtime image's `/etc/pip.conf` sets `install.user = true`.** A launcher that creates a venv and runs its pip fails with "Can not perform a '--user' install". Set `PIP_CONFIG_FILE=/dev/null` or `PIP_USER=0` for that call. uv doesn't read pip's config.
-- **uv is not in the runtime image.** It lives in the project's `~/.local/bin`, so a new project has none until something runs `pip install --user uv`.
+- **uv is not in the runtime image.** It lives in the project's `~/.local/bin`, so a new project has none until something runs `pip install --user uv`. That installs whatever version PyPI serves, unverified; the deploy launcher instead unpacks a uv wheel uploaded with the bundle, after checking its sha256.
 
 ## Trusting an internal CA
 

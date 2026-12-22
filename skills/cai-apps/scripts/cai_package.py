@@ -28,6 +28,7 @@ VAR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 EXCLUDE_DIRS = {".git", ".venv", "node_modules", "__pycache__", "keytabs"}
 EXCLUDE_FILES = (".env*", "*.pem", "*.key", "*.keytab")  # secrets never go into a tarball
 LAUNCHER_TEMPLATE = Path(__file__).with_name("launcher_template.py")
+WHEEL_NAME = re.compile(r"(?P<dist>[^-]+)-(?P<version>[^-]+)(-\d[^-]*)?-[^-]+-[^-]+-[^-]+\.whl")
 CONSTANTS_BLOCK = re.compile(r"# --- constants:.*?# --- end of constants ---\n", re.DOTALL)
 
 
@@ -196,6 +197,13 @@ class Bundle:
     node_sha256: str = ""
     port_var: str = ""
     required: list[str] = field(default_factory=list)
+    version: str = ""  # python: the app wheel's version
+    wheel_sha256: str = ""
+    uv_version: str = ""  # python: the uv wheel the launcher unpacks when it needs uv
+    uv_wheel: str = ""
+    uv_sha256: str = ""
+    source_commit: str = ""  # SOURCE's git commit, when it is a git checkout
+    source_dirty: bool | None = None  # whether SOURCE had uncommitted or untracked changes
 
 
 def run_step(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
@@ -209,6 +217,63 @@ def fetch_text(url: str) -> str:
         return r.read().decode()
 
 
+def sha256_of(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def normalize(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def git_state(source: Path) -> tuple[str, bool | None, list[str]]:
+    """SOURCE's commit, whether it has changes (untracked files count), and the changed paths; ("", None, [])
+    when SOURCE is not in a git checkout."""
+    git = shutil.which("git")
+    if not git:
+        return "", None, []
+
+    def out(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([git, "-C", str(source), *args], capture_output=True, text=True, check=False)
+
+    head = out("rev-parse", "HEAD")
+    if head.returncode:
+        return "", None, []
+    changes = out("status", "--porcelain", "--", ".").stdout.splitlines()
+    return head.stdout.strip(), bool(changes), changes
+
+
+def check_source(source: Path, b: Bundle, wheel: Path | None, prompter: Prompter) -> None:
+    b.source_commit, b.source_dirty, changes = git_state(source)
+    if not b.source_commit:
+        say(f"{source} is not a git checkout: the record can't name the commit deployed")
+    elif b.source_dirty and not wheel:
+        say(f"{source} has uncommitted changes, so the bundle matches no commit:")
+        for line in changes[:15]:
+            print(f"    {line}", file=sys.stderr)
+        if len(changes) > 15:
+            print(f"    ... and {len(changes) - 15} more", file=sys.stderr)
+        if not prompter.yes("Package it anyway (the record notes it)?", False):
+            die("stopped: commit the changes, or deploy a built wheel with --wheel")
+
+
+def fetch_uv(out: Path, b: Bundle, uv: str) -> None:
+    """The uv wheel for the runtime (manylinux x86_64), pinned to the local uv's version: the launcher unpacks its
+    binary, after checking the sha256 recorded here, when the target project needs uv. Nothing comes from PyPI then."""
+    version = subprocess.run([uv, "--version"], capture_output=True, text=True, check=False).stdout
+    m = re.match(r"uv (\d+\.\d+\.\d+)", version)
+    if not m:
+        die("can't read the local uv's version")
+    b.uv_version = m.group(1)
+    run_step(
+        [shutil.which("uvx") or "uvx", "-q", "--from", "pip", "pip", "download", "-q", "--no-deps"]
+        + ["--only-binary=:all:", "--platform", "manylinux2014_x86_64", "--platform", "manylinux_2_28_x86_64"]
+        + ["--implementation", "py", "--python-version", b.python_version, "-d", str(out / "wheelhouse")]
+        + [f"uv=={b.uv_version}"]
+    )
+    wheel = next((out / "wheelhouse").glob(f"uv-{b.uv_version}-*.whl"), None) or die(f"no uv {b.uv_version} wheel")
+    b.uv_wheel, b.uv_sha256 = wheel.name, sha256_of(wheel)
+
+
 def detect_kind(source: Path) -> str:
     if (source / "pyproject.toml").exists():
         return "python"
@@ -217,7 +282,11 @@ def detect_kind(source: Path) -> str:
     return "node" if (source / "package.json").exists() else "other"
 
 
-def package_python(source: Path, out: Path, work: Path, app: AppDef, b: Bundle, prompter: Prompter) -> None:
+def package_python(
+    source: Path, out: Path, work: Path, app: AppDef, b: Bundle, prompter: Prompter, given: Path | None = None
+) -> None:
+    """The app wheel (built from SOURCE, or the one given with --wheel), its dependencies from uv.lock as wheels for
+    the runtime, and a pinned uv wheel."""
     try:
         import tomllib
     except ImportError:
@@ -229,8 +298,30 @@ def package_python(source: Path, out: Path, work: Path, app: AppDef, b: Bundle, 
     b.python_version = prompter.ask(
         "Python version of the target runtime", app.last("python_version", m.group(1) if m else "3.12")
     )
-    say(f"building the wheel and downloading every dependency as a wheel for Python {b.python_version}")
-    run_step([uv, "build", "-q", "--wheel", "--out-dir", str(work / "dist")], cwd=source)
+    project = tomllib.loads((source / "pyproject.toml").read_text()).get("project", {})
+    b.pkg = normalize(project["name"])
+    if given:
+        wheel = given.resolve()
+        m = WHEEL_NAME.fullmatch(wheel.name)
+        if not wheel.is_file() or not m:
+            die(f"not a wheel: {given}")
+        if normalize(m["dist"]) != b.pkg:
+            die(f"{wheel.name} is not {project['name']} (the project in {source / 'pyproject.toml'})")
+        static = project.get("version", "")
+        if (
+            static
+            and static != m["version"]
+            and not prompter.yes(
+                f"{wheel.name} is version {m['version']}, pyproject.toml says {static}. Deploy it anyway?", False
+            )
+        ):
+            die("stopped")
+        say(f"using {wheel.name}; downloading every dependency in uv.lock as a wheel for Python {b.python_version}")
+    else:
+        say(f"building the wheel and downloading every dependency as a wheel for Python {b.python_version}")
+        run_step([uv, "build", "-q", "--wheel", "--out-dir", str(work / "dist")], cwd=source)
+        wheel = next((work / "dist").glob("*.whl"))
+        m = WHEEL_NAME.fullmatch(wheel.name) or die(f"unexpected wheel name {wheel.name}")
     requirements = out / "requirements.txt"
     export = [uv, "export", "-q", "--frozen", "--no-dev", "--no-emit-project", "--no-header", "-o", str(requirements)]
     run_step(export, cwd=source)
@@ -243,11 +334,11 @@ def package_python(source: Path, out: Path, work: Path, app: AppDef, b: Bundle, 
         + ["--only-binary=:all:", "--python-version", b.python_version, *platforms, "--implementation", "cp"]
         + ["-r", str(requirements), "-d", str(out / "wheelhouse")]
     )
-    wheel = next((work / "dist").glob("*.whl"))
     shutil.copy2(wheel, out / "wheelhouse" / wheel.name)
-    b.wheel = wheel.name
-    project = tomllib.loads((source / "pyproject.toml").read_text()).get("project", {})
-    b.pkg = re.sub(r"[-_.]+", "-", project["name"]).lower()
+    b.wheel, b.version, b.wheel_sha256 = wheel.name, m["version"], sha256_of(wheel)
+    say(f"app wheel {b.wheel} sha256 {b.wheel_sha256}")
+    fetch_uv(out, b, uv)
+    say(f"uv {b.uv_version} wheel for the target project, sha256 {b.uv_sha256}")
     first_script = next(iter(project.get("scripts", {})), "")
     b.entry = prompter.ask("Command to run (a [project.scripts] entry)", app.last("entry", first_script))
     if not b.entry:
@@ -359,6 +450,9 @@ def render_launcher(b: Bundle, app_dir: str) -> str:
         "JAVA_SDK": b.java_sdk,
         "NODE_VERSION": b.node_version,
         "NODE_SHA256": b.node_sha256,
+        "UV_VERSION": b.uv_version,
+        "UV_WHEEL": b.uv_wheel,
+        "UV_SHA256": b.uv_sha256,
     }
     template = LAUNCHER_TEMPLATE.read_text()
     block = "".join(f"{k} = {v!r}\n" for k, v in consts.items())
@@ -368,11 +462,14 @@ def render_launcher(b: Bundle, app_dir: str) -> str:
     return rendered
 
 
-def package(source: Path, out: Path, work: Path, app: AppDef, prompter: Prompter) -> Bundle:
+def package(source: Path, out: Path, work: Path, app: AppDef, prompter: Prompter, wheel: Path | None = None) -> Bundle:
     b = Bundle()
     b.kind = prompter.ask("App type (python, java, node, other)", app.last("kind", detect_kind(source)))
+    if wheel and b.kind != "python":
+        die(f"--wheel is for a python app, not {b.kind}")
+    check_source(source, b, wheel, prompter)
     if b.kind == "python":
-        package_python(source, out, work, app, b, prompter)
+        package_python(source, out, work, app, b, prompter, wheel)
     elif b.kind == "java":
         package_java(source, out, app, b, prompter)
     elif b.kind in ("node", "other"):

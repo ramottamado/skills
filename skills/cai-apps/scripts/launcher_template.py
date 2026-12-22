@@ -12,6 +12,7 @@ import sys
 import tarfile
 import tempfile
 import urllib.request
+import zipfile
 from pathlib import Path
 
 # --- constants: cai_package.py replaces this block with the app's values when it renders the launcher ---
@@ -26,6 +27,9 @@ REQUIRED = ()  # variables the program can't start without
 JAVA_SDK = ""  # java: the SDKMAN identifier of the JDK
 NODE_VERSION = ""  # node: the Node.js release, e.g. v22.12.0
 NODE_SHA256 = ""  # node: the sha256 of node-<version>-linux-x64.tar.xz
+UV_VERSION = ""  # python: the uv in wheelhouse/, e.g. 0.13.6
+UV_WHEEL = ""  # python: that uv wheel's file name
+UV_SHA256 = ""  # python: its sha256, recorded at packaging
 # --- end of constants ---
 
 
@@ -101,14 +105,27 @@ def install_node(target):
     os.unlink(path)
 
 
+def install_uv(target, wheel):
+    """The uv binary from the uv wheel uploaded with the bundle, checked against the sha256 recorded at packaging.
+    Nothing is downloaded: the binary is unpacked from the wheel, so neither pip nor PyPI is involved."""
+    if hashlib.sha256(wheel.read_bytes()).hexdigest() != UV_SHA256:
+        sys.exit(f"[launcher] {wheel.name}: sha256 differs from the one recorded at packaging; not using it")
+    log(f"uv {UV_VERSION} not found in {target.parent}: unpacking it from {wheel.name}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(f".{target.name}.partial")
+    with zipfile.ZipFile(wheel) as z, z.open(f"uv-{UV_VERSION}.data/scripts/uv") as src, open(partial, "wb") as dst:
+        shutil.copyfileobj(src, dst)
+    partial.chmod(0o755)
+    partial.rename(target)
+
+
 if KIND == "python":
-    # cai-apps: Python runs through uv; a packaged app is a uv tool whose executable is run directly.
-    uv = shutil.which("uv") or str(Path.home() / ".local/bin/uv")
-    if not Path(uv).exists():
-        log("uv not found: installing it from PyPI (pip install --user uv)")
-        step([shutil.which("python3") or sys.executable, "-m", "pip", "install", "--user", "--quiet", "uv"])
-        uv = str(Path.home() / ".local/bin/uv")
+    # cai-apps: Python runs through uv; a packaged app is a uv tool whose executable is run directly. uv is the
+    # version pinned at packaging, kept in the app folder, so every start and every restart uses the same one.
     tools, house = app / "tools", app / "wheelhouse"
+    uv = app / "uv" / UV_VERSION / "uv"
+    if not uv.exists():
+        install_uv(uv, house / UV_WHEEL)
     env.update(UV_TOOL_DIR=str(tools), UV_TOOL_BIN_DIR=str(tools / "bin"))  # paths built at start
     want = digest(app / "requirements.txt", *house.glob("*.whl"))
     if not stamp.exists() or stamp.read_text() != want:

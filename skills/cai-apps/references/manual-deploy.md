@@ -21,6 +21,7 @@ Run from a CAI session (it needs `CDSW_DOMAIN` and `CDSW_APIV2_KEY`; the session
 ```bash
 uv run --script cai_apps.py deploy [SOURCE]                          # package, pick a project, upload, create or redeploy
 uv run --script cai_apps.py deploy [SOURCE] --package-only OUT       # only the bundle and launcher, into an empty OUT
+uv run --script cai_apps.py deploy [SOURCE] --wheel PATH             # python: deploy a built wheel, such as a release asset
 uv run --script cai_apps.py deploy [SOURCE] --update-env NAME ...    # set variables (asked hidden), restart; no upload
 uv run --script cai_apps.py deploy [SOURCE] --manifest FILE
 ```
@@ -34,10 +35,12 @@ uv run --script cai_apps.py deploy [SOURCE] --manifest FILE
 
    | Kind | Detected by | Bundle | The launcher, on first start |
    |---|---|---|---|
-   | python | `pyproject.toml` (needs `uv.lock`) | the app wheel, hash-pinned `requirements.txt` (`uv export`), every dependency as a wheel for the runtime's Python and `manylinux` x86_64 | installs `uv` if missing, then the wheel as a uv tool, offline, from the uploaded wheels |
+   | python | `pyproject.toml` (needs `uv.lock`) | the app wheel (built from SOURCE, or the `--wheel` given), hash-pinned `requirements.txt` (`uv export`), every dependency as a wheel for the runtime's Python and `manylinux` x86_64, and the `manylinux` x86_64 uv wheel of the local uv's version | unpacks `uv` from that wheel into `apps/<subdomain>/uv/<version>/` after checking its sha256, then installs the app wheel as a uv tool, offline, from the uploaded wheels |
    | java | `pom.xml`, `build.gradle(.kts)` | the jar you built | installs SDKMAN and the JDK chosen at packaging, unless `JAVA_HOME` is set |
    | node | `package.json` (needs `package-lock.json`) | a tarball with production `node_modules` (`npm ci --omit=dev`, run with the same Node.js build the app will use) | downloads that Node.js build and checks its sha256, unless `NODE_HOME` is set |
    | other | anything else | a tarball of the folder plus a start command | unpacks it and runs the command with bash |
+
+   **What gets packaged.** Without `--wheel`, the bundle comes from the working tree. If SOURCE is a git checkout with uncommitted or untracked changes (`git status` of SOURCE), it lists them and asks `Package it anyway?` (default no), because the bundle then matches no commit. `--wheel PATH` (python only) skips `uv build` and packages that wheel: its project name must match `pyproject.toml`, a static `version` that differs asks first, and the dependencies still come from SOURCE's `uv.lock`. A build from a clean checkout of a release tag was byte-identical to the release wheel, so `--wheel` is about choosing the artifact, not about a broken build.
 
    Tarballs leave out `.git`, `.venv`, `node_modules` (node rebuilds it), `__pycache__`, `keytabs`, `.env*`, `*.pem`, `*.key` and `*.keytab`, and the file list is shown for confirmation. `npm pack` is unsuitable: it drops the lockfile and the dependencies.
 3. **Launcher**: `launcher.py`, rendered from [launcher_template.py](../scripts/launcher_template.py) with the app's values, following the rules in [launchers.md](launchers.md): a fixed root (`PROJECT_ROOT`, never `__file__`), `[launcher]` log lines, the program in the foreground with its exit status, only the program's port variable set from `CDSW_APP_PORT`, and a fail-fast check of the variables it can't start without. It reinstalls the bundle only when the bundle's digest changes.
@@ -89,7 +92,9 @@ Renaming in place (`PATCH` of `subdomain` and the launcher path) was left out: i
     "manual_deploy": {
       "project": "My Service", "run_as_user": "svc_my_service",
       "kind": "python", "entry": "my-service", "python_version": "3.12",
-      "required": ["DB_HOST", "DB_PASSWORD"], "prompted_env": ["DB_PASSWORD"]
+      "required": ["DB_HOST", "DB_PASSWORD"], "prompted_env": ["DB_PASSWORD"],
+      "version": "1.4.0", "wheel": "my_service-1.4.0-py3-none-any.whl", "wheel_sha256": "c446e0d8…",
+      "uv_version": "0.13.6", "source_commit": "e795ca6d…", "source_dirty": false
     }
   }]
 }
@@ -98,6 +103,7 @@ Renaming in place (`PATCH` of `subdomain` and the launcher path) was left out: i
 - `env` keeps the `${VAR:-default}` templates, not the filled values.
 - `script` is relative to the **target** project's root.
 - `prompted_env` holds only the names of the variables typed at deploy.
+- `version`, `wheel`, `wheel_sha256` and `uv_version` (python) and `source_commit` and `source_dirty` (any kind, when SOURCE is a git checkout) say what was deployed. `source_dirty: true` means the bundle came from a tree with changes, so no commit reproduces it. With `--wheel`, `source_commit` is the tree that supplied `uv.lock`, and `wheel_sha256` identifies the wheel itself.
 - `manual_deploy` also has `start`, `port_var`, `java_major`, `java_sdk` and `node_major` when they apply. `create` ignores the block.
 
 ## Facts that cost time to learn
@@ -121,7 +127,7 @@ Why the standard library and not `cmlapi`: `cmlapi` reaches a session through a 
 Runtime facts the launcher relies on:
 
 - **`/etc/pip.conf` in the runtime image sets `install.user = true`** (and `break-system-packages`). A launcher that creates a venv and runs its pip fails with "Can not perform a '--user' install". uv doesn't read pip's config. Other launchers need `PIP_CONFIG_FILE=/dev/null` or `PIP_USER=0`.
-- **uv is not in the runtime image.** It lives in the project's `~/.local/bin`, so a new project has none. The launcher installs it with `pip install --user uv`, which pip.conf sends to `~/.local/bin`.
+- **uv is not in the runtime image.** A project has one only if something installed it in `~/.local/bin`. The launcher doesn't use that one: it uses the uv uploaded with the bundle (the local uv's version, the `manylinux` x86_64 wheel, its sha256 written into the launcher), unpacked once into `apps/<subdomain>/uv/<version>/uv`. Every start uses the same uv, and nothing comes from PyPI at start. A wheel whose sha256 differs stops the launcher. The wheel adds about 17 MB to the upload.
 - **Python**: `uv tool install --force --offline --no-index --find-links <wheelhouse> --constraints requirements.txt --python <runtime python3> <app wheel>`, with `UV_TOOL_DIR` and `UV_TOOL_BIN_DIR` inside the app folder. Then it runs `<tool dir>/<pkg>/bin/<entry>`, as in "Running a packaged app (wheel)" in [launchers.md](launchers.md).
 - **Java**: the runtimes have no suitable JDK. SDKMAN installs with `https://get.sdkman.io?rcupdate=false` (no shell rc edits), with `sdkman_auto_answer=true` and `sdkman_colour_enable=false` in `etc/config`, then `sdk install java <id>`. Identifiers include the build, such as `21.0.13.1+2-tem`. `JAVA_HOME` in the app environment overrides it.
 - **Node.js**: the official `node-vX-linux-x64.tar.xz`, with the version and sha256 recorded at packaging (from `index.json` and `SHASUMS256.txt`). `NODE_HOME` overrides it.
@@ -144,4 +150,6 @@ Tell the user when a deploy relies on one of these:
 - the final unpack step of `sdk install java` on CAI (download and resume were verified, and a JVM run from the launcher was verified with a JDK via `JAVA_HOME`)
 - a Node.js app deployed to CAI (verified end to end only with a local fake root)
 - the Python path was verified on CAI once, with a real app, including run-as a dedicated machine user
+- the pinned uv unpacked from the uploaded wheel on CAI (unpacking, the sha256 check and the offline install were verified locally with only `python3` on `PATH`)
+- `--wheel` and the record's `source_commit`, `source_dirty` and `wheel_sha256` in a real deploy (verified with `--package-only` and the record writer)
 - a Python app with no runtime dependencies on CAI: its `requirements.txt` holds only a comment, and it builds and installs offline locally, but its upload and start on CAI are untested

@@ -24,6 +24,7 @@ Run with `uv run --script cai_apps.py ...` (standard library only; plain `python
   cai_apps.py delete my-service [--backup FILE] [--yes] [--dry-run]
   cai_apps.py deploy [SOURCE]                   # package SOURCE, deploy it into a separate project (asks)
   cai_apps.py deploy [SOURCE] --package-only OUT       # only build the bundle and launcher into OUT
+  cai_apps.py deploy [SOURCE] --wheel PATH             # python: deploy a built wheel instead of building SOURCE
   cai_apps.py deploy [SOURCE] --update-env NAME ...    # set variables on the deployed app (asked hidden), restart
 
 The manifest is --manifest, else $CAI_APPS_MANIFEST, else ./deploy/apps.json. For deploy it is --manifest, else
@@ -619,6 +620,12 @@ def main(argv: list[str] | None = None) -> None:
         "--manifest", type=Path, help="default: SOURCE/deploy/apps.manual.json, else SOURCE/deploy/apps.json"
     )
     s.add_argument("--package-only", type=Path, metavar="OUT", help="only build the bundle and launcher into OUT")
+    s.add_argument(
+        "--wheel",
+        type=Path,
+        metavar="PATH",
+        help="python: deploy this wheel (e.g. a release asset) instead of building",
+    )
     s.add_argument(
         "--update-env", nargs="+", metavar="NAME", help="set these variables on the deployed app, then restart it"
     )
