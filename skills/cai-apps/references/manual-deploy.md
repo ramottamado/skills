@@ -108,6 +108,7 @@ API v2, tested on version 26.06.13. Check the workbench's own `swagger.json` for
 |---|---|
 | `POST /projects` | `template: "local"`, documented as an empty project, fails within ~50 ms (`creation_status: failure`). `template: "blank"` works and gives a project with one `.gitignore`. |
 | `POST /projects/{id}/files` | The multipart **field name is the destination path** (relative to `/home/cdsw`). Folders are created as needed. |
+| same | An **empty file is refused**: HTTP 400 `failed to write file '<path>': rpc error: code = Unknown desc = EOF`. A Python app with no runtime dependencies gets a `requirements.txt` holding only a comment, and the script stops before it creates a project if the bundle has any other empty file. |
 | same | An upload **never overwrites**: to an existing path it saves `name(1).ext` and keeps the old file. Delete first, then check for `(n)` copies (the script does both). |
 | `GET`/`DELETE /projects/{id}/files/{path}` | `{path}` takes `/` raw or as `%2F`. The project root lists as `.`; `%2F` alone answers 301. A missing folder is an HTTP error. |
 | `PUT /projects/{id}/collaborators/{username}` | `{"permission": "operator"}` adds a machine user so it can be `run_as`. `GET /projects/{id}/machineusers` then gives its numeric `user_id`. |
@@ -143,3 +144,4 @@ Tell the user when a deploy relies on one of these:
 - the final unpack step of `sdk install java` on CAI (download and resume were verified, and a JVM run from the launcher was verified with a JDK via `JAVA_HOME`)
 - a Node.js app deployed to CAI (verified end to end only with a local fake root)
 - the Python path was verified on CAI once, with a real app, including run-as a dedicated machine user
+- a Python app with no runtime dependencies on CAI: its `requirements.txt` holds only a comment, and it builds and installs offline locally, but its upload and start on CAI are untested

@@ -234,6 +234,8 @@ def package_python(source: Path, out: Path, work: Path, app: AppDef, b: Bundle, 
     requirements = out / "requirements.txt"
     export = [uv, "export", "-q", "--frozen", "--no-dev", "--no-emit-project", "--no-header", "-o", str(requirements)]
     run_step(export, cwd=source)
+    if not requirements.read_text().strip():  # no runtime dependencies; CAI's files API rejects an empty file
+        requirements.write_text("# no runtime dependencies\n")
     (out / "wheelhouse").mkdir()
     platforms = ["--platform", "manylinux2014_x86_64", "--platform", "manylinux_2_28_x86_64"]
     run_step(

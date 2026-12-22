@@ -116,6 +116,11 @@ def upload_bundle(api: Api, out: Path, dest: str, kind: str) -> None:
         )
 
 
+def empty_files(out: Path) -> list[str]:
+    """Files the files API would refuse: it answers HTTP 400 "rpc error: ... EOF" to a zero-byte upload."""
+    return sorted(p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file() and p.stat().st_size == 0)
+
+
 def app_by_subdomain(api: Api, subdomain: str) -> dict | None:
     return next((a for a in api.apps() if a["subdomain"] == subdomain), None)
 
@@ -401,6 +406,11 @@ def cmd_deploy(args: argparse.Namespace, prompter: Prompter | None = None, api: 
             out = work / "bundle"
             out.mkdir()
         bundle = package(source, out, work, app, prompter)
+        empty = empty_files(out)
+        if empty and api is not None:  # checked before a project is created
+            die(f"CAI can't upload an empty file: {', '.join(empty)} (give each some content, or leave it out)")
+        if empty:
+            say(f"warning: CAI can't upload an empty file: {', '.join(empty)}")
         if api is None:
             say(f"package only: bundle and launcher are in {out} (upload them to {dest}/)")
             return 0
